@@ -2,7 +2,7 @@
 <html lang="fr">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-qFvJGENkLnCpPrQfb3h6aYiHUhtpJ02CroPKSJpPb8Q=' 'sha256-N2ArDq01wAi1zkiA0hTtqLANbBBQA3U+K7VJt5Pnh6w='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://server.arcgisonline.com https://upload.wikimedia.org https://thumb.wikimedia.org https://commons.wikimedia.org; connect-src https://nominatim.openstreetmap.org https://api.frankfurter.dev https://en.wikipedia.org https://fr.wikipedia.org https://query.wikidata.org; manifest-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'sha256-qFvJGENkLnCpPrQfb3h6aYiHUhtpJ02CroPKSJpPb8Q=' 'sha256-JvzTZq+h/+0vdw5eA+gH/zinKKxus7MUVjI1C6CcAeU='; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://server.arcgisonline.com https://upload.wikimedia.org https://thumb.wikimedia.org https://commons.wikimedia.org; connect-src https://nominatim.openstreetmap.org https://msearch.gsi.go.jp https://api.frankfurter.dev https://en.wikipedia.org https://fr.wikipedia.org https://query.wikidata.org; manifest-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'">
 <meta name="referrer" content="strict-origin">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>PVT Japon</title>
@@ -1868,17 +1868,62 @@ $('#homeCard').addEventListener('click', async e => {
   }
 });
 // géocodage de l'adresse : renvoie {lat, lng, label} ou null
-async function geocodeAddress(q){
+// Localiser une adresse : coordonnées ou lien Google Maps collés → position exacte ;
+// adresse en japonais → service d'adresses officiel du Japon (GSI), au numéro près ;
+// adresse en lettres latines → OpenStreetMap, puis une forme simplifiée (quartier) s'il ne trouve rien.
+const hasJapanese = s => /[\u3040-\u30ff\u3400-\u9fff]/.test(s);
+function coordsIn(q){
+  const pats = [/@(-?\d+\.\d+),\s*(-?\d+\.\d+)/, /!3d(-?\d+\.\d+)!4d(-?\d+\.\d+)/,
+    /[?&](?:q|query|ll|center|destination)=(-?\d+\.\d+)(?:,|%2C)\s*(-?\d+\.\d+)/i, /^\s*(-?\d{1,2}\.\d+)\s*[, ]\s*(-?\d{2,3}\.\d+)\s*$/];
+  for (const re of pats){
+    const m = q.match(re);
+    if (m){ const lat = +m[1], lng = +m[2]; if (lat > 20 && lat < 46.5 && lng > 122 && lng < 154) return {lat, lng}; }
+  }
+  return null;
+}
+// « 2-chōme-3-18 Takami, Konohana Ward, Osaka, 554-0001, Japon » → « Takami 2-chome, Konohana Ward, Osaka »
+function simplerAddress(q){
+  const parts = q.normalize('NFD').replace(/[\u0300-\u036f]/g, '').split(',').map(x => x.trim())
+    .filter(x => x && !/^(japon|japan|japon)$/i.test(x)).map(x => x.replace(/\b\d{3}-\d{4}\b/g, '').trim()).filter(Boolean);
+  let i = -1, block = '';
+  parts.forEach((x, k) => {
+    if (i >= 0) return;
+    let m = x.match(/^(\d+)-chome(?:-\d+)*\s+(.+)$/i) || x.match(/^(\d+)-\d+(?:-\d+)?\s+(.+)$/);
+    if (m){ i = k; block = `${m[2]} ${m[1]}-chome`; return; }
+    m = x.match(/^(.+?)\s+(\d+)-(?:chome(?:-\d+)*|\d+(?:-\d+)?)$/i);
+    if (m){ i = k; block = `${m[1]} ${m[2]}-chome`; }
+  });
+  const rest = i >= 0 ? parts.slice(i + 1) : parts.slice(1);
+  return {block: i >= 0 ? [block, ...rest].join(', ') : '', area: rest.join(', ')};
+}
+async function nominatim(q){
   const r = await fetch(`https://nominatim.openstreetmap.org/search?format=json&countrycodes=jp&limit=1&accept-language=fr&q=${encodeURIComponent(q)}`);
-  const d = (await r.json())[0];
-  return d ? {lat:+d.lat, lng:+d.lon, label:d.display_name} : null;
+  return (await r.json())[0] || null;
+}
+async function geocodeAddress(q){
+  const c = coordsIn(q);
+  if (c) return {...c, label:'position collée', exact:true};
+  if (/maps\.app\.goo\.gl|goo\.gl\/maps/i.test(q)) return {short:true};
+  if (hasJapanese(q)){
+    const r = await fetch(`https://msearch.gsi.go.jp/address-search/AddressSearch?q=${encodeURIComponent(q.replace(/〒?\d{3}-?\d{4}/g, '').trim())}`);
+    const d = (await r.json())[0];
+    if (d) return {lat:d.geometry.coordinates[1], lng:d.geometry.coordinates[0], label:d.properties.title, exact:true};
+  }
+  const s = simplerAddress(q);
+  // forme simplifiée d'abord : avec ses numéros, OpenStreetMap tombe parfois sur le mauvais quartier
+  for (const t of [s.block, q, s.area]){
+    if (!t) continue;
+    const d = await nominatim(t);
+    if (d) return {lat:+d.lat, lng:+d.lon, label:d.display_name, exact:['building','house','amenity','shop','tourism'].includes(d.addresstype)};
+  }
+  return null;
 }
 function homeSheet(h, msg){
   const exists = state.homes.some(x => x.id === h.id);
   const pos = msg || (h.lat != null ? ['ok', 'Placé sur la carte ✓'] : ['', 'Pas encore placé sur la carte']);
   openSheet(`<h3>${exists ? 'Modifier le logement' : 'Nouveau logement'}</h3>
     <label>Nom (facultatif)<input id="hName" value="${esc(h.name)}" placeholder="Ex. Share house Tokyo, Appart Osaka…"></label>
-    <label>Adresse exacte<textarea id="hAddr" rows="3" placeholder="Ex. Maison Kitazawa 203, 3-12-5 Kitazawa, Setagaya-ku, Tokyo 155-0031">${esc(h.address)}</textarea></label>
+    <label>Adresse exacte<textarea id="hAddr" rows="3" placeholder="Adresse (idéalement en japonais, ex. 大阪市此花区高見2-3-18), ou coordonnées / lien Google Maps">${esc(h.address)}</textarea></label>
     <div class="sheet-actions" style="margin:0 0 10px">
       <button class="btn grow" type="button" id="hFind">Localiser l'adresse</button>
       <button class="btn grow" type="button" id="hPlace">Placer à la main</button>
@@ -1897,9 +1942,12 @@ function homeSheet(h, msg){
       status('', 'Recherche…');
       try {
         const r = await geocodeAddress(q);
-        if (!r) return status('err', 'Adresse introuvable : utilise « Placer à la main ».');
+        if (r?.short) return status('err', 'Les liens courts Google Maps ne se lisent pas : colle plutôt les coordonnées (appui long sur le lieu dans Google Maps, puis copie les chiffres).');
+        if (!r) return status('err', 'Adresse introuvable : colle-la en japonais (ex. 大阪市此花区高見2-3-18) ou ses coordonnées, sinon « Placer à la main ».');
         Object.assign(h, {lat:r.lat, lng:r.lng});
-        status('ok', 'Trouvé : ' + r.label + ' — vérifie sur la carte, sinon place-le à la main.');
+        status(r.exact ? 'ok' : 'err', r.exact
+          ? 'Trouvé : ' + r.label + ' — vérifie sur la carte.'
+          : 'Position approximative (quartier) : ' + r.label + '. Pour le bâtiment exact, colle l\'adresse en japonais ou ses coordonnées, ou place-le à la main.');
         if (map){ map.flyTo([r.lat, r.lng], 16, {duration:.8}); }
       } catch(e){ status('err', 'Recherche indisponible : utilise « Placer à la main ».'); }
     };
